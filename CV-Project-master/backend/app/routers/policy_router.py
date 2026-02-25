@@ -1,0 +1,105 @@
+"""
+Dress Code Policy API
+
+GET  /api/dresscode-policy  -- get the current policy (from DB)
+PUT  /api/dresscode-policy  -- update the policy from the config panel
+"""
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+
+from app.core.database import get_db
+from app.models.dresscode_policy import DressCodePolicy
+from app.models.stream_config import StreamConfig
+from app.schemas.dresscode_policy import DressCodePolicyRead, DressCodePolicyUpdate
+from app.services.video_processor import update_policy
+
+router = APIRouter()
+
+
+async def _get_or_create_policy(db: AsyncSession) -> DressCodePolicy:
+    """Get the single global policy row, creating it if it doesn't exist."""
+    result = await db.execute(select(DressCodePolicy).limit(1))
+    policy = result.scalar_one_or_none()
+    if policy is None:
+        policy = DressCodePolicy(
+            enabled_camera_ids=[],
+            restricted_labels=["shorts"],
+            confidence_threshold=0.8,
+            enabled=True,
+        )
+        db.add(policy)
+        await db.flush()
+        await db.refresh(policy)
+    return policy
+
+
+async def _sync_policy_to_runtime(db: AsyncSession, policy: DressCodePolicy):
+    """
+    Resolve enabled_camera_ids -> per-source detection config and push
+    the policy to the video processor runtime.
+
+    Builds a mapping keyed by (source_path, view_key) so that multiple
+    videos can each have independent detection settings.
+    """
+    # Maps: source_path -> set of view_keys that should run detection
+    detection_map: dict[str, set[str]] = {}
+    # Maps: (source_path, view_key) -> camera_id  for DB event tagging
+    camera_id_map: dict[tuple[str, str], str] = {}
+
+    if policy.enabled and policy.enabled_camera_ids:
+        result = await db.execute(
+            select(StreamConfig).where(
+                StreamConfig.camera_id.in_(policy.enabled_camera_ids)
+            )
+        )
+        configs = result.scalars().all()
+        for sc in configs:
+            view_key = "original" if sc.view_index == -1 else f"partition_{sc.view_index}"
+            src = sc.source_path
+
+            if src not in detection_map:
+                detection_map[src] = set()
+            detection_map[src].add(view_key)
+            camera_id_map[(src, view_key)] = sc.camera_id
+
+    update_policy({
+        "enabled_camera_ids": policy.enabled_camera_ids or [],
+        "restricted_labels": policy.restricted_labels or ["shorts"],
+        "confidence_threshold": policy.confidence_threshold or 0.8,
+        "detection_map": detection_map,
+        "camera_id_map": {f"{k[0]}||{k[1]}": v for k, v in camera_id_map.items()},
+    })
+
+
+@router.get("/api/dresscode-policy", response_model=DressCodePolicyRead)
+async def get_policy(db: AsyncSession = Depends(get_db)):
+    policy = await _get_or_create_policy(db)
+    return policy
+
+
+@router.put("/api/dresscode-policy", response_model=DressCodePolicyRead)
+async def update_policy_endpoint(
+    update: DressCodePolicyUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    policy = await _get_or_create_policy(db)
+
+    # Apply partial updates
+    if update.enabled_camera_ids is not None:
+        policy.enabled_camera_ids = update.enabled_camera_ids
+    if update.restricted_labels is not None:
+        policy.restricted_labels = update.restricted_labels
+    if update.confidence_threshold is not None:
+        policy.confidence_threshold = update.confidence_threshold
+    if update.enabled is not None:
+        policy.enabled = update.enabled
+
+    await db.flush()
+    await db.refresh(policy)
+
+    # Push updated policy to the video processor runtime
+    await _sync_policy_to_runtime(db, policy)
+
+    return policy
