@@ -14,7 +14,17 @@ export default defineConfig({
     allowedHosts: true, // Allow all hosts (RunPod changing URLs)
     hmr: {
       clientPort: 443, // RunPod exposes via HTTPS (443)
-    }
+    },
+    proxy: {
+      '/api': {
+        target: 'http://localhost:8001',
+        changeOrigin: true,
+      },
+      '/ws': {
+        target: 'http://localhost:8001',
+        ws: true,
+      },
+    },
   },
   resolve: {
     alias: {

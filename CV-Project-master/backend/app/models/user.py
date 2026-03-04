@@ -9,7 +9,7 @@ class User(Base):
     username = Column(String(80), unique=True, nullable=True, index=True)
     email = Column(String(320), nullable=True, unique=True)
     password_hash = Column(String(255), nullable=True)
-    role = Column(String(50), nullable=False, default="viewer")
+    role = Column(String(50), nullable=False, default="staff")
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     def __repr__(self) -> str:

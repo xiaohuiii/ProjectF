@@ -19,7 +19,7 @@ class UserCreate(BaseModel):
     username: str
     email: Optional[str] = None
     password: str
-    role: str = "viewer"
+    role: str = "staff"
 
 
 class UserUpdate(BaseModel):
@@ -32,8 +32,9 @@ class UserUpdate(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    """Schema for login request."""
-    username: str
+    """Schema for login request (email or username)."""
+    email: Optional[str] = None
+    username: Optional[str] = None
     password: str
 
 

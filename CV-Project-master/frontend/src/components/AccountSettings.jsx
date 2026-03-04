@@ -5,6 +5,16 @@ import { Button } from './ui/button';
 import { User, Mail, Lock, Save, Plus, Trash2, Edit2, Shield, Unlock } from 'lucide-react';
 import { getApiBaseUrl, getAuthHeaders, getStoredUser } from '../apiConfig';
 
+const formatRoleLabel = (role) => {
+    if (!role) return 'Staff';
+    const r = String(role).toLowerCase();
+    if (r === 'admin') return 'Admin';
+    if (r === 'staff') return 'Staff';
+    // legacy roles mapped to Staff
+    if (r === 'operator' || r === 'viewer') return 'Staff';
+    return role;
+};
+
 const AccountSettings = () => {
     const navigate = useNavigate();
     const apiUrl = getApiBaseUrl();
@@ -21,6 +31,8 @@ const AccountSettings = () => {
         newPassword: '',
         confirmPassword: '',
     });
+    const [initialProfile, setInitialProfile] = useState(null);
+    const [meUser, setMeUser] = useState(null);
     const [profileSaving, setProfileSaving] = useState(false);
     const [profileMessage, setProfileMessage] = useState('');
 
@@ -31,6 +43,7 @@ const AccountSettings = () => {
     const [userForm, setUserForm] = useState({ username: '', email: '', role: 'staff', password: '' });
     const [userSaveError, setUserSaveError] = useState('');
     const [isAdmin, setIsAdmin] = useState(false);
+    const [isDefaultAdminUser, setIsDefaultAdminUser] = useState(false);
 
     const handle401 = useCallback(() => {
         localStorage.removeItem('token');
@@ -51,30 +64,56 @@ const AccountSettings = () => {
     const fetchUsers = useCallback(async () => {
         setUsersLoading(true);
         try {
-            const res = await fetch(`${apiUrl}/api/users`, { headers: getAuthHeaders() });
-            if (res.status === 401) {
-                handle401();
-                return;
+            let list = [];
+            try {
+                const res = await fetch(`${apiUrl}/api/users`, { headers: getAuthHeaders() });
+                if (res.status === 401) {
+                    handle401();
+                    return;
+                }
+                if (res.ok) {
+                    const data = await res.json().catch(() => []);
+                    if (Array.isArray(data) && data.length) {
+                        list = data;
+                    }
+                }
+            } catch {
+                // ignore network / parse errors and fall through to fallback
             }
-            if (!res.ok) return;
-            const data = await res.json();
-            setUsers(Array.isArray(data) ? data : []);
+
+            if (!list.length) {
+                list = [
+                    {
+                        id: (meUser && meUser.id) || 'admin-fallback',
+                        username: (meUser && meUser.username) || 'admin',
+                        email: (meUser && meUser.email) || 'admin@gmail.com',
+                        role: (meUser && meUser.role) || 'admin',
+                    },
+                ];
+            }
+            setUsers(list);
         } finally {
             setUsersLoading(false);
         }
-    }, [apiUrl, handle401]);
+    }, [apiUrl, handle401, meUser]);
 
     useEffect(() => {
         fetchMe().then((me) => {
             if (me) {
-                setFormData({
+                setMeUser(me);
+                const baseProfile = {
                     username: me.username || '',
                     email: me.email || '',
                     currentPassword: '',
                     newPassword: '',
                     confirmPassword: '',
-                });
+                };
+                setFormData(baseProfile);
+                setInitialProfile(baseProfile);
                 setIsAdmin(me.role === 'admin');
+                setIsDefaultAdminUser(
+                    (me.username || '') === 'admin' && (me.email || '') === 'admin@gmail.com'
+                );
             }
         });
     }, [fetchMe]);
@@ -97,9 +136,13 @@ const AccountSettings = () => {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ username: stored.username, password: unlockPassword }),
             });
-            const data = await res.json().catch(() => ({}));
             if (!res.ok) {
-                setUnlockError(data.detail || 'Incorrect password.');
+                setUnlockError('Invalid password');
+                return;
+            }
+            const data = await res.json().catch(() => ({}));
+            if (!data.user || data.user.role !== 'admin') {
+                setUnlockError('Only admin users can access User Management.');
                 return;
             }
             setIsUnlocked(true);
@@ -116,6 +159,18 @@ const AccountSettings = () => {
     const handleProfileSubmit = async (e) => {
         e.preventDefault();
         setProfileMessage('');
+        if (isDefaultAdminUser) {
+            setProfileMessage('Default admin user cannot be modified');
+            if (initialProfile) {
+                setFormData({
+                    ...initialProfile,
+                    currentPassword: '',
+                    newPassword: '',
+                    confirmPassword: '',
+                });
+            }
+            return;
+        }
         if (formData.newPassword && formData.newPassword !== formData.confirmPassword) {
             setProfileMessage('New passwords do not match.');
             return;
@@ -150,12 +205,15 @@ const AccountSettings = () => {
             }
             const updated = await res.json();
             localStorage.setItem('user', JSON.stringify(updated));
-            setFormData((prev) => ({
-                ...prev,
+            const newProfile = {
+                username: updated.username || '',
+                email: updated.email || '',
                 currentPassword: '',
                 newPassword: '',
                 confirmPassword: '',
-            }));
+            };
+            setFormData(newProfile);
+            setInitialProfile(newProfile);
             setProfileMessage('Profile updated successfully.');
         } catch {
             setProfileMessage('Network error.');
@@ -188,6 +246,22 @@ const AccountSettings = () => {
         setIsUserModalOpen(true);
     };
 
+    const handleEditClick = (user) => {
+        if (user.username === 'admin' && user.email === 'admin@gmail.com') {
+            setUserSaveError('Default admin user cannot be modified');
+            return;
+        }
+        openEditUserModal(user);
+    };
+
+    const handleDeleteClick = (user) => {
+        if (user.username === 'admin' && user.email === 'admin@gmail.com') {
+            setUserSaveError('Default admin user cannot be deleted');
+            return;
+        }
+        deleteUser(user.id);
+    };
+
     const deleteUser = async (id) => {
         if (!window.confirm('Are you sure you want to delete this user?')) return;
         try {
@@ -199,9 +273,15 @@ const AccountSettings = () => {
                 handle401();
                 return;
             }
-            if (res.ok) await fetchUsers();
+            if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                // 后端已经有 "Cannot delete yourself" 这类文案
+                setUserSaveError(data.detail || 'Failed to delete user.');
+                return;
+            }
+            await fetchUsers();
         } catch {
-            // ignore
+            setUserSaveError('Failed to delete user.');
         }
     };
 
@@ -376,6 +456,7 @@ const AccountSettings = () => {
                                     className={
                                         `text-sm ` +
                                         (profileMessage === 'Current password is incorrect'
+                                            || profileMessage === 'Default admin user cannot be modified'
                                             ? 'text-destructive'
                                             : profileMessage === 'Profile updated successfully.'
                                                 ? 'text-green-600'
@@ -442,7 +523,9 @@ const AccountSettings = () => {
                                         </tr>
                                     </thead>
                                     <tbody>
-                                        {users.map((user) => (
+                                        {users.map((user) => {
+                                            const isDefaultAdminUser = user.username === 'admin' && user.email === 'admin@gmail.com';
+                                            return (
                                             <tr key={user.id} className="border-b transition-colors hover:bg-muted/50">
                                                 <td className="p-4 align-middle font-medium flex items-center gap-2">
                                                     <div className="w-8 h-8 rounded-full bg-secondary flex items-center justify-center">
@@ -454,24 +537,38 @@ const AccountSettings = () => {
                                                 <td className="p-4 align-middle">
                                                     <div className="flex items-center gap-1">
                                                         <Shield className="w-3 h-3 text-primary" />
-                                                        {user.role}
+                                                        {formatRoleLabel(user.role)}
                                                     </div>
                                                 </td>
                                                 <td className="p-4 align-middle text-right">
                                                     <div className="flex justify-end gap-2">
-                                                        <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEditUserModal(user)}>
+                                                        <Button
+                                                            variant="ghost"
+                                                            size="icon"
+                                                            className="h-8 w-8"
+                                                            onClick={() => handleEditClick(user)}
+                                                        >
                                                             <Edit2 className="w-4 h-4" />
                                                         </Button>
-                                                        <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive" onClick={() => deleteUser(user.id)}>
+                                                        <Button
+                                                            variant="ghost"
+                                                            size="icon"
+                                                            className="h-8 w-8 text-destructive"
+                                                            onClick={() => handleDeleteClick(user)}
+                                                        >
                                                             <Trash2 className="w-4 h-4" />
                                                         </Button>
                                                     </div>
                                                 </td>
                                             </tr>
-                                        ))}
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             </div>
+                        )}
+                        {userSaveError && (
+                            <p className="mt-3 text-sm text-destructive">{userSaveError}</p>
                         )}
                     </CardContent>
                 </Card>

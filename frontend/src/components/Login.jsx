@@ -3,20 +3,36 @@ import { useNavigate } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './ui/card';
 import { Button } from './ui/button';
 import { Activity, Lock, User } from 'lucide-react';
+import { getApiBaseUrl } from '../apiConfig';
 
 const Login = ({ onLogin }) => {
-    const [username, setUsername] = useState('');
+    const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
+    const [loading, setLoading] = useState(false);
     const navigate = useNavigate();
 
-    const handleSubmit = (e) => {
+    const handleSubmit = async (e) => {
         e.preventDefault();
-        if (username === 'admin' && password === 'admin') {
-            onLogin();
+        setError('');
+        setLoading(true);
+        try {
+            const res = await fetch(`${getApiBaseUrl()}/api/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email, password }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                setError(data.detail || 'Invalid credentials. Please try again.');
+                return;
+            }
+            onLogin(data.access_token, data.user);
             navigate('/');
-        } else {
-            setError('Invalid credentials. Please try again.');
+        } catch (err) {
+            setError('Network error. Please try again.');
+        } finally {
+            setLoading(false);
         }
     };
 
@@ -34,20 +50,20 @@ const Login = ({ onLogin }) => {
                 <Card>
                     <CardHeader>
                         <CardTitle>Sign In</CardTitle>
-                        <CardDescription>Default: admin / admin</CardDescription>
+                        <CardDescription>Sign in with your account</CardDescription>
                     </CardHeader>
                     <CardContent>
                         <form onSubmit={handleSubmit} className="space-y-4">
                             <div className="space-y-2">
-                                <label className="text-sm font-medium">Username</label>
+                                <label className="text-sm font-medium">Email</label>
                                 <div className="relative">
                                     <User className="absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
                                     <input
                                         type="text"
                                         className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-sm transition-colors file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pl-9"
-                                        placeholder="Enter your username"
-                                        value={username}
-                                        onChange={(e) => setUsername(e.target.value)}
+                                        placeholder="Enter your email"
+                                        value={email}
+                                        onChange={(e) => setEmail(e.target.value)}
                                         required
                                     />
                                 </div>
@@ -73,8 +89,8 @@ const Login = ({ onLogin }) => {
                                 </div>
                             )}
 
-                            <Button type="submit" className="w-full">
-                                Sign In
+                            <Button type="submit" className="w-full" disabled={loading}>
+                                {loading ? 'Signing in...' : 'Sign In'}
                             </Button>
                         </form>
                     </CardContent>

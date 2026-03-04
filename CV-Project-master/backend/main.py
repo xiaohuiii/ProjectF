@@ -28,25 +28,46 @@ async def lifespan(app: FastAPI):
         print("[Startup] Server will run without DB. Set DATABASE_URL in .env to enable persistence.")
 
     if db_ok:
-        # Create default admin user if no user with username 'admin' exists
+        # Create or normalize default admin user
         try:
             async with AsyncSessionLocal() as db:
-                r = await db.execute(select(User).where(User.username == "admin"))
-                if r.scalar_one_or_none() is None:
-                    from app.routers.auth_router import hash_password
-                    import uuid
+                r = await db.execute(
+                    select(User).where(
+                        (User.username == "admin")
+                        | (User.email.in_(["admin@gmail.com", "admin@visionguard.ai"]))
+                    )
+                )
+                admin = r.scalar_one_or_none()
+                from app.routers.auth_router import hash_password
+                import uuid
+
+                if admin is None:
                     admin = User(
                         id=str(uuid.uuid4()),
                         username="admin",
-                        email="admin@visionguard.ai",
+                        email="admin@gmail.com",
                         password_hash=hash_password("admin"),
                         role="admin",
                     )
                     db.add(admin)
                     await db.commit()
-                    print("[Startup] Default admin user created (username: admin, password: admin)")
+                    print("[Startup] Default admin user created (email: admin@gmail.com, password: admin)")
+                else:
+                    changed = False
+                    if admin.email != "admin@gmail.com":
+                        admin.email = "admin@gmail.com"
+                        changed = True
+                    if not admin.password_hash:
+                        admin.password_hash = hash_password("admin")
+                        changed = True
+                    if admin.role != "admin":
+                        admin.role = "admin"
+                        changed = True
+                    if changed:
+                        await db.commit()
+                        print("[Startup] Normalized existing admin user to email admin@gmail.com")
         except Exception as e:
-            print(f"[Startup] Warning: Could not create default user: {e}")
+            print(f"[Startup] Warning: Could not create/normalize default user: {e}")
 
         # Sync dress code policy to runtime on startup
         try:

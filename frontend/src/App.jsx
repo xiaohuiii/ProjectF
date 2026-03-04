@@ -13,29 +13,37 @@ import VideoUpload from './components/VideoUpload';
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
-    return localStorage.getItem('isAuthenticated') === 'true';
+    return !!localStorage.getItem('token');
   });
 
-  const handleLogin = () => {
+  const handleLogin = (token, user) => {
+    if (token) localStorage.setItem('token', token);
+    if (user) localStorage.setItem('user', JSON.stringify(user));
     setIsAuthenticated(true);
-    localStorage.setItem('isAuthenticated', 'true');
   };
 
   const handleLogout = () => {
+    localStorage.removeItem('token');
+    localStorage.removeItem('user');
     setIsAuthenticated(false);
-    localStorage.removeItem('isAuthenticated');
   };
 
   return (
     <Router>
       <Routes>
-        <Route path="/login" element={
-          isAuthenticated ? <Navigate to="/" replace /> : <Login onLogin={handleLogin} />
-        } />
+        <Route
+          path="/login"
+          element={
+            isAuthenticated ? <Navigate to="/" replace /> : <Login onLogin={handleLogin} />
+          }
+        />
 
-        <Route path="/" element={
-          isAuthenticated ? <Layout onLogout={handleLogout} /> : <Navigate to="/login" replace />
-        }>
+        <Route
+          path="/"
+          element={
+            isAuthenticated ? <Layout onLogout={handleLogout} /> : <Navigate to="/login" replace />
+          }
+        >
           <Route index element={<Dashboard />} />
           <Route path="people-counting" element={<PeopleCounting />} />
           <Route path="dress-code" element={<DressCode />} />

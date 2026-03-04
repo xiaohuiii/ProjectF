@@ -7,7 +7,7 @@ class User(Base):
 
     id = Column(String, primary_key=True)  # Maps to Supabase Auth UUID
     email = Column(String(320), nullable=False, unique=True)
-    role = Column(String(50), nullable=False, default="viewer")
+    role = Column(String(50), nullable=False, default="staff")
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     def __repr__(self) -> str:
