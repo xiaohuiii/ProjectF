@@ -20,6 +20,7 @@ export default defineConfig({
       '/api': {
         target: 'http://localhost:8000',
         changeOrigin: true,
+        timeout: 10000,
       },
       '/ws': {
         target: 'http://localhost:8000',

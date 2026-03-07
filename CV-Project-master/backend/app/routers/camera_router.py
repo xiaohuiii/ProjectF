@@ -11,7 +11,7 @@ from app.models.stream_config import StreamConfig
 from app.schemas.camera import CameraCreate, CameraRead
 from app.core.database import get_db, AsyncSessionLocal
 from app.core.globals import FRAME_BUFFERS
-from app.services.video_processor import start_producer_thread
+from app.services.video_processor import start_producer_thread, is_producer_running
 
 router = APIRouter()
 
@@ -46,6 +46,11 @@ async def websocket_endpoint(websocket: WebSocket, camera_id: str):
 
     source_path = config_row.source_path
     view_index = config_row.view_index
+
+    # If no producer is running for this source (e.g. after server restart), start it so the client gets frames
+    if not is_producer_running(source_path):
+        print(f"[WS] Starting producer for {camera_id} source={source_path}")
+        start_producer_thread(source_path, getattr(config_row, "is_fisheye", False), active_views=None)
 
     # Map view_index to buffer key
     target_key = 'original'
@@ -84,6 +89,8 @@ async def websocket_endpoint(websocket: WebSocket, camera_id: str):
             # Consumer limit (~25FPS update to client)
             await asyncio.sleep(0.04)
 
+    except asyncio.CancelledError:
+        pass
     except WebSocketDisconnect:
         pass
 

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from './ui/card';
 import { Button } from './ui/button';
-import { Save, Timer } from 'lucide-react';
+import { Save, Timer, RotateCcw } from 'lucide-react';
 import { getApiBaseUrl, getWSUrl } from '../apiConfig';
 import { cn } from '../lib/utils';
 import StreamPlayer from './StreamPlayer';
@@ -85,6 +85,11 @@ const FallDetection = () => {
         setTimeout(() => setSaveMessage(''), 5000);
     };
 
+    const handleReset = () => {
+        setInactivityTimer(30);
+        setSaveMessage('');
+    };
+
     return (
         <div className="flex flex-col h-full space-y-6">
             <div className="flex items-center justify-between">
@@ -132,6 +137,10 @@ const FallDetection = () => {
                             <Button onClick={handleSave} className="w-full" disabled={saving || !selectedCamera}>
                                 <Save className="w-4 h-4 mr-2" />
                                 {saving ? 'Saving...' : 'Save Configuration'}
+                            </Button>
+                            <Button variant="outline" onClick={handleReset} className="w-full">
+                                <RotateCcw className="w-4 h-4 mr-2" />
+                                Reset All
                             </Button>
                             {saveMessage && (
                                 <p className={cn(

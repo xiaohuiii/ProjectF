@@ -11,6 +11,7 @@ from app.routers import policy_router
 from app.routers import detection_router
 from app.routers import counting_router
 from app.routers import auth_router
+from app.routers import fall_detection_router
 from app.models.user import User
 from sqlalchemy import select
 
@@ -85,6 +86,12 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             print(f"[Startup] Warning: Could not load counting configs: {e}")
 
+        # Load fall detection configs from DB into in-memory cache
+        try:
+            await fall_detection_router.load_fall_detection_configs_from_db()
+        except Exception as e:
+            print(f"[Startup] Warning: Could not load fall detection configs: {e}")
+
     # Start background tasks only when DB is available
     task = asyncio.create_task(detection_router.violation_persistence_loop()) if db_ok else None
     snapshot_task = asyncio.create_task(counting_router.counting_snapshot_persistence_loop()) if db_ok else None
@@ -116,6 +123,7 @@ app.include_router(policy_router.router)
 app.include_router(detection_router.router)
 app.include_router(counting_router.router)
 app.include_router(auth_router.router)
+app.include_router(fall_detection_router.router)
 
 if __name__ == "__main__":
     import uvicorn

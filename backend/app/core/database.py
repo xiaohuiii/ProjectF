@@ -13,6 +13,7 @@ engine = create_async_engine(
     connect_args={
         "statement_cache_size": 0,
         "prepared_statement_cache_size": 0,
+        "timeout": 10,  # 连接建立超时（秒），避免登录时长时间挂起
     },
 )
 

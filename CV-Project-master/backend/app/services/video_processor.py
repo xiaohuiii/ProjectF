@@ -19,7 +19,13 @@ import numpy as np
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from DefishVideoCV import FisheyeMultiView
-from app.core.globals import FRAME_BUFFERS, ACTIVE_PRODUCERS
+from app.core.globals import (
+    FRAME_BUFFERS,
+    PRODUCER_THREADS,
+    PRODUCER_STOP_EVENTS,
+    PRODUCER_META,
+    PRODUCER_LOCK,
+)
 from ultralytics import YOLO
 from turbojpeg import TurboJPEG
 from app.services.dresscode_detector import classify_lower_body, crop_full_person
@@ -31,12 +37,19 @@ from app.routers.counting_router import (
     update_live_counts,
     queue_counting_snapshot,
 )
+from app.routers.fall_detection_router import (
+    get_fall_detection_views,
+    get_fall_detection_camera_id,
+    get_fall_detection_config,
+)
+from app.services.fall_detector import process_detections as fall_process_detections
 
 # ---------------------------------------------------------------------------
 # Snapshot output directory
 # ---------------------------------------------------------------------------
 BACKEND_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROJECT_ROOT = os.path.dirname(BACKEND_ROOT)
+UPLOAD_ROOT = os.path.abspath(os.path.join(PROJECT_ROOT, "temp_video_uploads"))
 SNAPSHOT_DIR = os.path.join(PROJECT_ROOT, "temp_video_uploads", "snapshots")
 os.makedirs(SNAPSHOT_DIR, exist_ok=True)
 
@@ -48,16 +61,6 @@ try:
 except Exception as e:
     print(f"[System] Warning: TurboJPEG not found: {e}. Using OpenCV fallback.")
     jpeg = None
-
-# ---------------------------------------------------------------------------
-# Initialize YOLO-Pose Model
-# ---------------------------------------------------------------------------
-print("[System] Loading YOLOv11-Pose Model...")
-try:
-    model = YOLO("yolo11m-pose.pt")
-except Exception as e:
-    print(f"[System] Warning: Failed to load YOLO model: {e}")
-    model = None
 
 # ---------------------------------------------------------------------------
 # In-memory violation event queue (consumed by detection_router)
@@ -84,28 +87,100 @@ def drain_violation_queue() -> list:
 # Producer thread management
 # ---------------------------------------------------------------------------
 def start_producer_thread(source_path: str, is_fisheye: bool, active_views: list = None):
-    if source_path in ACTIVE_PRODUCERS:
-        return  # Already running
+    with PRODUCER_LOCK:
+        existing = PRODUCER_THREADS.get(source_path)
+        if existing is not None and existing.is_alive():
+            return  # Already running for this source
 
-    ACTIVE_PRODUCERS[source_path] = True
-    threading.Thread(
-        target=video_producer,
-        args=(source_path, is_fisheye, active_views),
-        daemon=True,
-    ).start()
+        stop_event = threading.Event()
+        source_abs = os.path.abspath(source_path)
+        source_meta = {
+            "is_file_source": os.path.isfile(source_abs),
+            "is_uploaded_source": os.path.commonpath([source_abs, UPLOAD_ROOT]) == UPLOAD_ROOT,
+        }
+
+        thread = threading.Thread(
+            target=video_producer,
+            args=(source_path, is_fisheye, active_views, stop_event, source_meta),
+            daemon=True,
+        )
+        PRODUCER_THREADS[source_path] = thread
+        PRODUCER_STOP_EVENTS[source_path] = stop_event
+        PRODUCER_META[source_path] = source_meta
+        thread.start()
+
+
+def stop_producer_thread(source_path: str, join_timeout: float = 2.0) -> bool:
+    """Request producer shutdown for a source. Returns True if fully stopped."""
+    with PRODUCER_LOCK:
+        thread = PRODUCER_THREADS.get(source_path)
+        stop_event = PRODUCER_STOP_EVENTS.get(source_path)
+
+    if thread is None or stop_event is None:
+        return True  # Already stopped / unknown source
+
+    stop_event.set()
+    if thread.is_alive():
+        thread.join(timeout=join_timeout)
+
+    if thread.is_alive():
+        print(f"[Producer] Stop requested but still alive for {source_path}")
+        return False
+
+    _cleanup_producer_state(source_path, clear_frame_buffer=True)
+    return True
+
+
+def is_producer_running(source_path: str) -> bool:
+    with PRODUCER_LOCK:
+        thread = PRODUCER_THREADS.get(source_path)
+        return thread.is_alive() if thread is not None else False
+
+
+def _cleanup_producer_state(source_path: str, clear_frame_buffer: bool):
+    with PRODUCER_LOCK:
+        PRODUCER_THREADS.pop(source_path, None)
+        PRODUCER_STOP_EVENTS.pop(source_path, None)
+        PRODUCER_META.pop(source_path, None)
+    if clear_frame_buffer:
+        FRAME_BUFFERS.pop(source_path, None)
 
 
 # ---------------------------------------------------------------------------
 # Main producer loop
 # ---------------------------------------------------------------------------
-def video_producer(source_path: str, is_fisheye: bool, active_views: list = None):
+def video_producer(
+    source_path: str,
+    is_fisheye: bool,
+    active_views: list = None,
+    stop_event: threading.Event | None = None,
+    source_meta: dict | None = None,
+):
     print(f"[Producer] Starting loop for {source_path}")
+
+    if stop_event is None:
+        stop_event = threading.Event()
+    if source_meta is None:
+        source_abs = os.path.abspath(source_path)
+        source_meta = {
+            "is_file_source": os.path.isfile(source_abs),
+            "is_uploaded_source": os.path.commonpath([source_abs, UPLOAD_ROOT]) == UPLOAD_ROOT,
+        }
 
     cap = cv2.VideoCapture(source_path)
     if not cap.isOpened():
         print(f"[Producer] Failed to open {source_path}")
-        if source_path in ACTIVE_PRODUCERS:
-            del ACTIVE_PRODUCERS[source_path]
+        _cleanup_producer_state(source_path, clear_frame_buffer=True)
+        return
+
+    # Per-stream model instance: isolates tracker state across concurrent sources.
+    print(f"[Producer] Loading YOLO model for {source_path}")
+    try:
+        local_model = YOLO("yolo26m-pose.pt")
+    except Exception as e:
+        print(f"[Producer] Failed to load YOLO model for {source_path}: {e}")
+        cap.release()
+        _cleanup_producer_state(source_path, clear_frame_buffer=True)
         return
 
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -182,20 +257,20 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
         Each detection dict:
             {track_id, person_bbox, label, confidence, lower_bbox, violation}
         """
-        if model is None:
+        if local_model is None:
             return [], 0, track_state
 
         try:
             # YOLO-Pose tracking with BoT-SORT for better occlusion handling.
             # BoT-SORT adds ReID appearance features + improved Kalman filter,
             # so tracks survive brief occlusions (e.g. door frame) much better.
-            results = model.track(
+            results = local_model.track(
                 source=img,
                 tracker="/workspace/CV-Project/backend/bytetrack_custom.yaml",
                 persist=True,
                 verbose=False,
                 classes=[0],        # person only
-                conf=0.35,          # lower threshold: keep detections during partial occlusion
+                conf=0.30,          # lower threshold: keep detections during partial occlusion
                 iou=0.5,            # more lenient matching: easier to re-associate after occlusion
                 imgsz=1280,         # matches training: imgsz=1280
                 device='0',
@@ -212,6 +287,7 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
                 else []
             )
             keypoints = r.keypoints.xy.cpu().numpy() if r.keypoints is not None else None
+            keypoints_data = r.keypoints.data.cpu().numpy() if r.keypoints is not None and hasattr(r.keypoints, 'data') else None
 
             people_count = len(boxes_xyxy)
             detections = []
@@ -256,7 +332,7 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
                                 "last_classified_frame": frame_count,
                             })
 
-                # Build detection entry
+                # Build detection entry (keypoints_data for fall detection)
                 det = {
                     "track_id": track_id,
                     "person_bbox": person_bbox,
@@ -265,6 +341,8 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
                     "lower_bbox": cls_result["lower_bbox"] if cls_result else None,
                     "violation": False,  # Will be set by policy check later
                 }
+                if keypoints_data is not None and i < keypoints_data.shape[0]:
+                    det["keypoints_data"] = keypoints_data[i]
                 detections.append(det)
 
             return detections, people_count, track_state
@@ -280,6 +358,7 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
         scaled = []
         for d in detections:
             sd = dict(d)
+            sd.pop("keypoints_data", None)  # Don't send to frontend
             if sd.get("person_bbox"):
                 b = sd["person_bbox"]
                 sd["person_bbox"] = [round(b[0]*sx), round(b[1]*sy), round(b[2]*sx), round(b[3]*sy)]
@@ -314,10 +393,49 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
     # Helper: get all views needing detection (dress code OR counting)
     # -----------------------------------------------------------------------
     def _get_all_detection_views():
-        """Union of dress-code views and people-counting views."""
+        """Union of dress-code, people-counting, and fall-detection views."""
         dresscode_views = _get_detection_views(source_path)
         counting_views = get_counting_views(source_path)
-        return dresscode_views | counting_views
+        fall_views = get_fall_detection_views(source_path)
+        return dresscode_views | counting_views | fall_views
+
+    # Fall detection: per-view, per-track state (fall_start_time, notified)
+    fall_track_state: dict[str, dict[int, dict]] = {}  # view_key -> { track_id -> { fall_start_time, notified } }
+
+    def _run_fall_detection_for_view(view_key, detections_unscaled):
+        """Run fall detection; if a person stays in fall pose >= inactivity_timer seconds, queue event."""
+        camera_id = get_fall_detection_camera_id(source_path, view_key)
+        if camera_id is None:
+            return
+        config = get_fall_detection_config(camera_id)
+        if config is None or not config.get("enabled", True):
+            return
+        inactivity_timer = max(1, config.get("inactivity_timer_seconds", 1))
+        now = time.time()
+
+        fall_map = fall_process_detections(detections_unscaled)
+        if view_key not in fall_track_state:
+            fall_track_state[view_key] = {}
+
+        for track_id, is_fall in fall_map.items():
+            if track_id not in fall_track_state[view_key]:
+                fall_track_state[view_key][track_id] = {"fall_start_time": None, "notified": False}
+            state = fall_track_state[view_key][track_id]
+            if is_fall:
+                if state["fall_start_time"] is None:
+                    state["fall_start_time"] = now
+                elif not state["notified"] and (now - state["fall_start_time"]) >= inactivity_timer:
+                    state["notified"] = True
+                    queue_violation_event({
+                        "id": str(uuid.uuid4()),
+                        "camera_id": camera_id,
+                        "event_type": "Fall Detected",
+                        "track_id": track_id,
+                        "inactivity_timer_seconds": inactivity_timer,
+                    })
+            else:
+                state["fall_start_time"] = None
+                state["notified"] = False
 
     def _run_counting_for_view(view_key, detections_unscaled, frame_shape):
         """Run people counting on unscaled detections for a specific view."""
@@ -362,18 +480,21 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
     # Main loop
     # -----------------------------------------------------------------------
     while True:
+        if stop_event.is_set():
+            print(f"[Producer] Stop requested for {source_path}")
+            break
+
         loop_start = time.time()
         ret, frame = cap.read()
 
         if not ret:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            # Reset tracking state on video loop
-            track_state = {}
-            cached_detections = []
-            cached_people_count = 0
-            # Reset people counters on video loop
-            for counter in people_counters.values():
-                counter.reset()
+            # Uploaded file source reached EOF: stop producer automatically.
+            if source_meta.get("is_uploaded_source") and source_meta.get("is_file_source"):
+                print(f"[Producer] EOF reached, stopping uploaded source: {source_path}")
+                break
+
+            # Non-upload/live source: transient read failure, keep retrying.
+            time.sleep(0.1)
             continue
 
         frame_count += 1
@@ -433,6 +554,9 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
                             if cd is not None:
                                 view_counting_data[key] = cd
                                 cached_counting_data[key] = cd
+
+                            # Run fall detection on unscaled detections
+                            _run_fall_detection_for_view(key, detections)
 
                             scaled = scale_detections(detections, orig_h, orig_w)
                             view_detections[key] = scaled
@@ -495,6 +619,9 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
                     if cd is not None:
                         cached_counting_data["original"] = cd
 
+                    # Run fall detection on unscaled detections
+                    _run_fall_detection_for_view("original", detections)
+
                     scaled = scale_detections(detections, orig_h, orig_w)
                     cached_detections = scaled
                     cached_people_count = people_count
@@ -518,6 +645,10 @@ def video_producer(source_path: str, is_fisheye: bool, active_views: list = None
         wait = delay - elapsed
         if wait > 0:
             time.sleep(wait)
+
+    cap.release()
+    _cleanup_producer_state(source_path, clear_frame_buffer=True)
+    print(f"[Producer] Stopped loop for {source_path}")
 
 
 # ---------------------------------------------------------------------------

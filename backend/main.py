@@ -11,6 +11,7 @@ from app.routers import policy_router
 from app.routers import detection_router
 from app.routers import counting_router
 from app.routers import fall_detection_router
+from app.routers import auth_router
 
 
 @asynccontextmanager
@@ -40,6 +41,15 @@ async def lifespan(app: FastAPI):
         await fall_detection_router.load_fall_detection_configs_from_db()
     except Exception as e:
         print(f"[Startup] Warning: Could not load fall detection configs: {e}")
+
+    # Ensure default admin user exists (username admin, password admin)
+    try:
+        async with AsyncSessionLocal() as db:
+            await auth_router.ensure_default_admin(db)
+            await db.commit()
+            print("[Startup] Default admin user ensured")
+    except Exception as e:
+        print(f"[Startup] Warning: Could not ensure default admin: {e}")
 
     # Start background task to persist violation events from the video producer
     task = asyncio.create_task(detection_router.violation_persistence_loop())
@@ -72,6 +82,7 @@ app.include_router(policy_router.router)
 app.include_router(detection_router.router)
 app.include_router(counting_router.router)
 app.include_router(fall_detection_router.router)
+app.include_router(auth_router.router)
 
 if __name__ == "__main__":
     import uvicorn

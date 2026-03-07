@@ -275,7 +275,6 @@ const AccountSettings = () => {
             }
             if (!res.ok) {
                 const data = await res.json().catch(() => ({}));
-                // 后端已经有 "Cannot delete yourself" 这类文案
                 setUserSaveError(data.detail || 'Failed to delete user.');
                 return;
             }
